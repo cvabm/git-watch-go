@@ -11,6 +11,8 @@ const (
 	DefaultIntervalSecs = 300
 )
 
+var AllowedIntervalSecs = []int{300, 600, 900, 1800, 3600}
+
 type Repo struct {
 	Path            string `json:"path"`
 	LastRemoteSHA   string `json:"last_remote_sha,omitempty"`
@@ -152,10 +154,31 @@ func DisplayName(path string) string {
 	return name
 }
 
-func normalize(cfg Config) Config {
-	if cfg.IntervalSecs <= 0 {
-		cfg.IntervalSecs = DefaultIntervalSecs
+func NormalizeInterval(secs int) int {
+	if secs <= 0 {
+		return DefaultIntervalSecs
 	}
+	best := AllowedIntervalSecs[0]
+	for _, item := range AllowedIntervalSecs {
+		if item == secs {
+			return item
+		}
+		if abs(item-secs) < abs(best-secs) {
+			best = item
+		}
+	}
+	return best
+}
+
+func abs(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
+func normalize(cfg Config) Config {
+	cfg.IntervalSecs = NormalizeInterval(cfg.IntervalSecs)
 	if cfg.Repos == nil {
 		cfg.Repos = []Repo{}
 	}

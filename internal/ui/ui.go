@@ -18,10 +18,11 @@ var intervals = []struct {
 	secs  int
 	label string
 }{
-	{60, "1 分钟"},
 	{300, "5 分钟"},
 	{600, "10 分钟"},
+	{900, "15 分钟"},
 	{1800, "30 分钟"},
+	{3600, "60 分钟"},
 }
 
 type repoModel struct {
@@ -589,28 +590,18 @@ func loadAppIcon() *walk.Icon {
 }
 
 func intervalIndex(secs int) int {
-	best := 1
+	secs = config.NormalizeInterval(secs)
 	for i, item := range intervals {
 		if item.secs == secs {
 			return i
 		}
-		if abs(item.secs-secs) < abs(intervals[best].secs-secs) {
-			best = i
-		}
 	}
-	return best
+	return 0
 }
 
 func dash(value string) string {
 	if strings.TrimSpace(value) == "" {
 		return "-"
-	}
-	return value
-}
-
-func abs(value int) int {
-	if value < 0 {
-		return -value
 	}
 	return value
 }

@@ -149,7 +149,7 @@ func (e *Engine) Remove(path string) {
 
 func (e *Engine) SetInterval(secs int) {
 	e.mu.Lock()
-	e.cfg.IntervalSecs = secs
+	e.cfg.IntervalSecs = config.NormalizeInterval(secs)
 	_ = config.Save(e.cfg)
 	e.mu.Unlock()
 	e.emit()
