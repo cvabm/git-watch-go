@@ -318,6 +318,13 @@ func (w *window) refresh() {
 	selected := w.selectedPath()
 	w.model.rows = snap.Results
 	w.model.PublishRowsReset()
+	// walk's TableView repaints on RowsReset without invalidating the ListView
+	// (LVSICF_NOINVALIDATEALL), and an owner-drawn ListView only re-reads row
+	// text when an item is redrawn. Without an explicit redraw the rows keep
+	// showing their old text, e.g. stuck at "检查中".
+	if n := len(w.model.rows); n > 0 {
+		w.model.PublishRowsChanged(0, n-1)
+	}
 	w.restoreSelection(selected)
 	if w.table != nil && w.table.CurrentIndex() < 0 && len(w.model.rows) > 0 {
 		_ = w.table.SetCurrentIndex(0)
