@@ -99,7 +99,10 @@ func (e *Engine) Check() []Notice {
 	e.mu.Unlock()
 	e.emit()
 
-	results := checkAll(repos)
+	e.checkAll(repos)
+	e.mu.Lock()
+	results := append([]gitrepo.Result(nil), e.results...)
+	e.mu.Unlock()
 	notices := e.apply(results)
 	return notices
 }
@@ -197,7 +200,7 @@ func (e *Engine) Pull(path string) error {
 	e.emit()
 
 	pullErr := gitrepo.PullFastForward(path)
-	result := gitrepo.Check(path, prevNotified)
+	result := gitrepo.CheckNoFetch(path, prevNotified)
 
 	e.mu.Lock()
 	for i := range e.results {
@@ -314,21 +317,40 @@ func (e *Engine) emit() {
 	}
 }
 
-func checkAll(repos []config.Repo) []gitrepo.Result {
-	results := make([]gitrepo.Result, len(repos))
-	sem := make(chan struct{}, 4)
+const maxConcurrentChecks = 8
+
+// checkAll checks every repo concurrently (bounded) and writes each result into
+// e.results as soon as it is ready, so the UI updates per repo instead of
+// waiting for the slowest one.
+func (e *Engine) checkAll(repos []config.Repo) {
+	limit := len(repos)
+	if limit > maxConcurrentChecks {
+		limit = maxConcurrentChecks
+	}
+	if limit < 1 {
+		return
+	}
+	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
-	for i, repo := range repos {
+	for _, repo := range repos {
 		wg.Add(1)
-		go func(i int, repo config.Repo) {
+		go func(repo config.Repo) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = gitrepo.Check(repo.Path, repo.LastNotifiedSHA)
-		}(i, repo)
+			result := gitrepo.Check(repo.Path, repo.LastNotifiedSHA)
+			e.mu.Lock()
+			for i := range e.results {
+				if config.SamePath(e.results[i].Path, result.Path) {
+					e.results[i] = result
+					break
+				}
+			}
+			e.mu.Unlock()
+			e.emit()
+		}(repo)
 	}
 	wg.Wait()
-	return results
 }
 
 func notifyDetail(result gitrepo.Result) string {

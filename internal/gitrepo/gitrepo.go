@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ const (
 	cmdTimeout     = 20 * time.Second
 	fetchTimeout   = 60 * time.Second
 	scanDepth      = 4
+	fieldSep       = "\x1f"
 )
 
 type State string
@@ -79,7 +81,18 @@ func FindRepos(root string, maxDepth int) []string {
 	return uniquePaths(found)
 }
 
-func Check(path string, prevNotified string) Result {
+// Check fetches the remotes and reports whether the repository is behind.
+func Check(path, prevNotified string) Result {
+	return check(path, prevNotified, true)
+}
+
+// CheckNoFetch reports the current state without contacting any remote. Use it
+// right after a fetch or a pull has already updated the remote-tracking refs.
+func CheckNoFetch(path, prevNotified string) Result {
+	return check(path, prevNotified, false)
+}
+
+func check(path, prevNotified string, doFetch bool) Result {
 	path = config.NormalizePath(path)
 	result := Result{
 		Path:  path,
@@ -92,42 +105,67 @@ func Check(path string, prevNotified string) Result {
 		result.Message = "目录不存在"
 		return result
 	}
-	if !IsRepo(path) {
+	st, err := readStatus(path, false)
+	if err != nil {
 		result.Message = "不是 Git 仓库"
 		return result
 	}
 
-	result.Branch = gitText(path, cmdTimeout, "HEAD", "rev-parse", "--abbrev-ref", "HEAD")
-	result.LocalSHA = gitText(path, cmdTimeout, "", "rev-parse", "HEAD")
-	result.LocalTime = commitTime(path, "HEAD")
+	result.Branch = st.Branch
+	if result.Branch == "" {
+		result.Branch = "HEAD"
+	}
+	result.LocalSHA = st.Head
 	result.RemoteURL = remoteURL(path)
 	if result.RemoteURL == "" {
 		result.Message = "没有配置远端"
 		return result
 	}
 
-	if _, err := gitOutput(path, fetchTimeout, "fetch", "--all", "--prune", "--quiet"); err != nil {
-		result.Message = "fetch 失败：" + err.Error()
-		return result
+	if doFetch {
+		if _, err := gitOutput(path, fetchTimeout, "fetch", "--all", "--prune", "--quiet"); err != nil {
+			result.Message = "fetch 失败：" + err.Error()
+			return result
+		}
 	}
 
-	upstream, err := resolveUpstream(path, result.Branch)
+	upstream := st.Upstream
+	if upstream == "" {
+		upstream, err = resolveUpstream(path, result.Branch)
+		if err != nil {
+			result.Message = err.Error()
+			return result
+		}
+	}
+
+	commits, err := showCommits(path, "HEAD", upstream)
 	if err != nil {
-		result.Message = err.Error()
+		// The remote branch may be missing; still report what the local HEAD is.
+		if local, lerr := showCommits(path, "HEAD"); lerr == nil && len(local) > 0 {
+			result.LocalTime = local[0].Time
+		}
+		result.Message = "找不到远端分支 " + upstream
 		return result
 	}
-
-	result.RemoteSHA = gitText(path, cmdTimeout, "", "rev-parse", upstream)
+	if len(commits) == 1 {
+		// git show collapses identical revisions: both refs point at the same
+		// commit, so local and remote details are the same.
+		commits = append(commits, commits[0])
+	}
+	if len(commits) > 0 {
+		result.LocalTime = commits[0].Time
+	}
+	if len(commits) > 1 {
+		result.RemoteSHA = commits[1].SHA
+		result.RemoteTime = commits[1].Time
+		result.RemoteSubject = commits[1].Summary
+	}
 	if result.RemoteSHA == "" {
 		result.Message = "找不到远端分支 " + upstream
 		return result
 	}
 
-	result.Behind = revCount(path, "HEAD.."+upstream)
-	result.Ahead = revCount(path, upstream+"..HEAD")
-	result.RemoteTime = commitTime(path, upstream)
-	result.RemoteSubject = gitText(path, cmdTimeout, "", "log", "-1", "--format=%h %s", upstream)
-
+	result.Ahead, result.Behind = revCountBoth(path, "HEAD..."+upstream)
 	others := otherBranchUpdates(path, result.Branch)
 	result.NotifyKey = notifyKey(result.RemoteSHA, others)
 	alreadyNotified := result.NotifyKey != "" && result.NotifyKey == prevNotified
@@ -185,21 +223,19 @@ func PullFastForward(path string) error {
 	if err != nil || !info.IsDir() {
 		return fmt.Errorf("目录不存在")
 	}
-	if !IsRepo(path) {
+	st, err := readStatus(path, true)
+	if err != nil {
 		return fmt.Errorf("不是 Git 仓库")
 	}
-	if dirty, err := worktreeDirty(path); err != nil {
-		return err
-	} else if dirty {
+	if st.Dirty {
 		return fmt.Errorf("工作区有未提交改动，已取消拉取")
 	}
 
-	branch := gitText(path, cmdTimeout, "HEAD", "rev-parse", "--abbrev-ref", "HEAD")
-	if branch == "" || branch == "HEAD" {
+	branch := st.Branch
+	if branch == "" {
 		return fmt.Errorf("当前处于分离 HEAD，已取消拉取")
 	}
-	remote := remoteURL(path)
-	if remote == "" {
+	if remoteURL(path) == "" {
 		return fmt.Errorf("没有配置远端")
 	}
 
@@ -207,12 +243,14 @@ func PullFastForward(path string) error {
 		return fmt.Errorf("fetch 失败：%s", err.Error())
 	}
 
-	upstream, err := resolveUpstream(path, branch)
-	if err != nil {
-		return err
+	upstream := st.Upstream
+	if upstream == "" {
+		upstream, err = resolveUpstream(path, branch)
+		if err != nil {
+			return err
+		}
 	}
-	behind := revCount(path, "HEAD.."+upstream)
-	ahead := revCount(path, upstream+"..HEAD")
+	ahead, behind := revCountBoth(path, "HEAD..."+upstream)
 	switch {
 	case ahead > 0 && behind > 0:
 		return fmt.Errorf("本地和远端都有新提交，已分叉，已取消拉取")
@@ -228,12 +266,93 @@ func PullFastForward(path string) error {
 	return nil
 }
 
-func worktreeDirty(path string) (bool, error) {
-	out, err := gitOutput(path, cmdTimeout, "status", "--porcelain")
-	if err != nil {
-		return false, fmt.Errorf("无法检查工作区：%s", err.Error())
+type branchStatus struct {
+	Branch   string
+	Head     string
+	Upstream string
+	Dirty    bool
+}
+
+// readStatus gets branch, upstream and HEAD in a single git call.
+func readStatus(path string, untracked bool) (branchStatus, error) {
+	mode := "--untracked-files=no"
+	if untracked {
+		mode = "--untracked-files=normal"
 	}
-	return strings.TrimSpace(out) != "", nil
+	out, err := gitOutput(path, cmdTimeout, "status", "--porcelain=v2", "--branch", mode)
+	if err != nil {
+		return branchStatus{}, err
+	}
+	var st branchStatus
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "# branch.oid "):
+			st.Head = strings.TrimSpace(strings.TrimPrefix(line, "# branch.oid "))
+		case strings.HasPrefix(line, "# branch.head "):
+			st.Branch = strings.TrimSpace(strings.TrimPrefix(line, "# branch.head "))
+		case strings.HasPrefix(line, "# branch.upstream "):
+			st.Upstream = strings.TrimSpace(strings.TrimPrefix(line, "# branch.upstream "))
+		case strings.HasPrefix(line, "#"):
+		default:
+			if strings.TrimSpace(line) != "" {
+				st.Dirty = true
+			}
+		}
+	}
+	if st.Head == "(initial)" {
+		st.Head = ""
+	}
+	if st.Branch == "(detached)" {
+		st.Branch = ""
+	}
+	return st, nil
+}
+
+type commitInfo struct {
+	SHA     string
+	Time    string
+	Summary string
+}
+
+// showCommits reads sha, commit time and subject for each revision in a single
+// git call. Revisions are returned in the order they were passed.
+func showCommits(path string, revs ...string) ([]commitInfo, error) {
+	args := append([]string{
+		"show", "-s",
+		"--date=format:%Y-%m-%d %H:%M:%S",
+		"--format=%H" + fieldSep + "%cd" + fieldSep + "%h %s",
+	}, revs...)
+	out, err := gitOutput(path, cmdTimeout, args...)
+	if err != nil {
+		return nil, err
+	}
+	var infos []commitInfo
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, fieldSep, 3)
+		if len(parts) < 3 {
+			continue
+		}
+		infos = append(infos, commitInfo{SHA: parts[0], Time: parts[1], Summary: parts[2]})
+	}
+	return infos, nil
+}
+
+// revCountBoth returns (ahead, behind) for a symmetric range such as
+// HEAD...origin/main using one rev-list call.
+func revCountBoth(path, revRange string) (int, int) {
+	out := gitText(path, cmdTimeout, "0\t0", "rev-list", "--left-right", "--count", revRange)
+	fields := strings.Fields(out)
+	if len(fields) < 2 {
+		return 0, 0
+	}
+	ahead, _ := strconv.Atoi(fields[0])
+	behind, _ := strconv.Atoi(fields[1])
+	return ahead, behind
 }
 
 type branchUpdate struct {
@@ -242,34 +361,67 @@ type branchUpdate struct {
 	Behind    int
 }
 
+// otherBranchUpdates reports local branches (other than the current one) that
+// are behind their upstream. One for-each-ref call covers all branches: the
+// ahead/behind counts come from %(upstream:track) and the upstream SHAs from
+// the remote-tracking refs listed in the same output.
 func otherBranchUpdates(path, current string) []branchUpdate {
-	out := gitText(path, cmdTimeout, "", "for-each-ref", "--format=%(refname:short)\t%(upstream:short)", "refs/heads")
-	if out == "" {
+	out, err := gitOutput(path, cmdTimeout, "for-each-ref",
+		"--format=%(refname)\t%(refname:short)\t%(upstream:short)\t%(upstream:track,nobracket)\t%(objectname)",
+		"refs/heads", "refs/remotes")
+	if err != nil {
 		return nil
 	}
-	var updates []branchUpdate
+	type headInfo struct {
+		branch   string
+		upstream string
+		track    string
+	}
+	remoteSHA := map[string]string{}
+	var heads []headInfo
 	for _, line := range strings.Split(out, "\n") {
-		parts := strings.Split(strings.TrimSpace(line), "\t")
-		if len(parts) < 2 {
+		parts := strings.Split(strings.TrimRight(line, "\r"), "\t")
+		if len(parts) < 5 {
 			continue
 		}
-		branch := strings.TrimSpace(parts[0])
-		upstream := strings.TrimSpace(parts[1])
-		remoteSHA := gitText(path, cmdTimeout, "", "rev-parse", upstream)
-		if branch == "" || upstream == "" || remoteSHA == "" || branch == current {
+		full, short, upstream, track, sha := parts[0], parts[1], parts[2], parts[3], parts[4]
+		switch {
+		case strings.HasPrefix(full, "refs/remotes/"):
+			remoteSHA[short] = sha
+		case strings.HasPrefix(full, "refs/heads/"):
+			heads = append(heads, headInfo{branch: short, upstream: upstream, track: track})
+		}
+	}
+	var updates []branchUpdate
+	for _, head := range heads {
+		if head.branch == "" || head.upstream == "" || head.branch == current {
 			continue
 		}
-		behind := revCount(path, branch+".."+upstream)
-		if behind <= 0 {
+		behind := trackBehind(head.track)
+		sha := remoteSHA[head.upstream]
+		if behind <= 0 || sha == "" {
 			continue
 		}
 		updates = append(updates, branchUpdate{
-			Branch:    branch,
-			RemoteSHA: remoteSHA,
+			Branch:    head.branch,
+			RemoteSHA: sha,
 			Behind:    behind,
 		})
 	}
 	return updates
+}
+
+// trackBehind parses the %(upstream:track,nobracket) value, e.g.
+// "behind 3" or "ahead 1, behind 2".
+func trackBehind(track string) int {
+	for _, part := range strings.Split(track, ",") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "behind ") {
+			n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "behind ")))
+			return n
+		}
+	}
+	return 0
 }
 
 func formatBranchUpdates(updates []branchUpdate) string {
@@ -286,10 +438,6 @@ func notifyKey(remoteSHA string, others []branchUpdate) string {
 		parts = append(parts, item.Branch+"="+item.RemoteSHA)
 	}
 	return strings.Join(parts, "|")
-}
-
-func commitTime(path, rev string) string {
-	return gitText(path, cmdTimeout, "", "log", "-1", "--date=format:%Y-%m-%d %H:%M:%S", "--format=%cd", rev)
 }
 
 func FormatCommit(sha, when string) string {
@@ -358,10 +506,24 @@ func resolveUpstream(path, branch string) (string, error) {
 	return "", fmt.Errorf("当前分支没有对应的远端分支")
 }
 
-func revCount(path, revRange string) int {
-	out := gitText(path, cmdTimeout, "0", "rev-list", "--count", revRange)
-	n, _ := strconv.Atoi(out)
-	return n
+var (
+	storeCredOnce sync.Once
+	storeCredOK   bool
+)
+
+// hasStoreCredentials reports whether ~/.git-credentials exists. When it does,
+// git can be told to skip Git Credential Manager (a slow .NET startup on
+// Windows) and read the file directly.
+func hasStoreCredentials() bool {
+	storeCredOnce.Do(func() {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		_, err = os.Stat(filepath.Join(home, ".git-credentials"))
+		storeCredOK = err == nil
+	})
+	return storeCredOK
 }
 
 func gitOutput(dir string, timeout time.Duration, args ...string) (string, error) {
@@ -370,10 +532,21 @@ func gitOutput(dir string, timeout time.Duration, args ...string) (string, error
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GCM_INTERACTIVE=never",
 	)
+	if hasStoreCredentials() {
+		// Prepend an empty helper to clear the system-level helper list, then
+		// add "store". Reading ~/.git-credentials is a few milliseconds while
+		// Git Credential Manager costs over a second per fetch.
+		env = append(env,
+			"GIT_CONFIG_COUNT=2",
+			"GIT_CONFIG_KEY_0=credential.helper", "GIT_CONFIG_VALUE_0=",
+			"GIT_CONFIG_KEY_1=credential.helper", "GIT_CONFIG_VALUE_1=store",
+		)
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
